@@ -1,0 +1,305 @@
+{
+  "name": "nova-go",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "axios": "^1.4.0",
+    "mapbox-gl": "^2.16.0",
+    "mapbox-gl-directions": "^4.1.0",
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "react-scripts": "5.0.1",
+    "three": "^0.158.0",
+    "threebox-plugin": "^0.0.1"
+  },
+  "scripts": {
+    "start": "react-scripts start",
+    "build": "react-scripts build"
+  }
+}
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Nova Go</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link href="https://api.mapbox.com/mapbox-gl-js/v2.16.0/mapbox-gl.css" rel="stylesheet" />
+    <style>body,html,#root{height:100%;margin:0}</style>
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>
+REACT_APP_MAPBOX_TOKEN=your_mapbox_token_here
+REACT_APP_OPENWEATHER_KEY=your_openweather_key_hereimport React from "react";
+import { createRoot } from "react-dom/client";
+import App from "./App";
+import "./index.css";
+
+createRoot(document.getElementById("root")).render(<App />);
+* { box-sizing: border-box; }
+html,body,#root { height: 100%; margin: 0; font-family: Arial, sans-serif; }
+#map { position:absolute; top:0; bottom:0; width:100%; }
+.controls { position: absolute; top: 10px; left: 10px; background: rgba(255,255,255,0.95); padding:10px; border-radius:8px; z-index: 2; width: 320px; }
+.controls input[type="text"]{width:100%; padding:8px; margin-bottom:8px}
+.row { display:flex; gap:8px; margin-bottom:8px; align-items:center; }
+.btn { padding:8px 12px; background:#007A3D; color:white; border:none; border-radius:6px; cursor:pointer; }
+.btn.secondary { background:#2b2b2b }
+.mode-toggle { display:flex; gap:6px; }
+.car-select { width:100%; padding:8px }
+import axios from "axios";
+
+export async function forwardGeocode(query, mapboxToken) {
+  const url = `https://api.mapbox.com/geocoding/v5/mapbox.places/${encodeURIComponent(query)}.json?access_token=${mapboxToken}&limit=5`;
+  const res = await axios.get(url);
+  return res.data;
+}
+
+export async function getDirections(origin, dest, mapboxToken) {
+  const url = `https://api.mapbox.com/directions/v5/mapbox/driving/${origin[0]},${origin[1]};${dest[0]},${dest[1]}?geometries=geojson&overview=full&access_token=${mapboxToken}`;
+  const res = await axios.get(url);
+  return res.data;
+}
+
+export async function querySpeedLimitAt(lng, lat, mapboxToken) {
+  try {
+    const tileset = 'mapbox.mapbox-streets-v8';
+    const url = `https://api.mapbox.com/v4/${tileset}/tilequery/${lng},${lat}.json?access_token=${mapboxToken}&radius=50&limit=5`;
+    const res = await axios.get(url);
+    const features = res.data.features || [];
+    for (const f of features) {
+      if (f.properties && (f.properties.speed_limit || f.properties.maxspeed || f.properties.maxspeed_forward)) {
+        return f.properties.speed_limit || f.properties.maxspeed || f.properties.maxspeed_forward;
+      }
+    }
+    return null;
+  } catch(e){
+    return null;
+  }
+}
+
+export async function getWeather(lat, lon, openWeatherKey) {
+  try {
+    const url = `https://api.openweathermap.org/data/2.5/weather?lat=${lat}&lon=${lon}&appid=${openWeatherKey}&units=metric`;
+    const res = await axios.get(url);
+    return res.data;
+  } catch(e){
+    return null;
+  }
+}
+import React, { useEffect, useRef, useState } from "react";
+import mapboxgl from "mapbox-gl";
+import { forwardGeocode, getDirections, querySpeedLimitAt, getWeather } from "./mapboxHelpers";
+
+const MAPBOX_TOKEN = process.env.REACT_APP_MAPBOX_TOKEN;
+const OPENWEATHER_KEY = process.env.REACT_APP_OPENWEATHER_KEY;
+
+mapboxgl.accessToken = MAPBOX_TOKEN;
+
+export default function App() {
+  const mapContainer = useRef(null);
+  const mapRef = useRef(null);
+  const tbRef = useRef(null);
+  const [query, setQuery] = useState("");
+  const [mapStyle, setMapStyle] = useState("mapbox/streets-v11");
+  const [selectedModel, setSelectedModel] = useState("suv");
+  const [route, setRoute] = useState(null);
+  const [navigating, setNavigating] = useState(false);
+  const [position, setPosition] = useState(null);
+  const [speedMps, setSpeedMps] = useState(0);
+  const [speedLimit, setSpeedLimit] = useState(null);
+  const [weather, setWeather] = useState(null);
+
+  useEffect(() => {
+    if (!mapRef.current) {
+      const map = new mapboxgl.Map({
+        container: mapContainer.current,
+        style: `mapbox://styles/${mapStyle}`,
+        center: [-74.006, 40.7128],
+        zoom: 13
+      });
+      mapRef.current = map;
+
+      map.on("load", async () => {
+        await loadThreeboxScript();
+        // @ts-ignore
+        const Threebox = window.Threebox;
+        try {
+          tbRef.current = new Threebox(map, map.getCanvas().getContext("webgl"), { defaultLights: true });
+        } catch(e) { console.warn("Threebox init failed", e); }
+
+        map.addSource("user-pos", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+        map.addLayer({
+          id: "user-pos-layer",
+          type: "circle",
+          source: "user-pos",
+          paint: { "circle-radius": 6, "circle-color": "#007A3D" }
+        });
+      });
+    }
+    return () => {
+      if (mapRef.current) mapRef.current.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!mapRef.current) return;
+    mapRef.current.setStyle(`mapbox://styles/${mapStyle}`);
+    mapRef.current.once("styledata", async () => {
+      await loadThreeboxScript();
+      // @ts-ignore
+      const Threebox = window.Threebox;
+      try {
+        tbRef.current = new Threebox(mapRef.current, mapRef.current.getCanvas().getContext("webgl"), { defaultLights: true });
+      } catch(e) { console.warn("Threebox re-init failed", e); }
+    });
+  }, [mapStyle]);
+
+  useEffect(() => {
+    let watchId;
+    if ("geolocation" in navigator) {
+      watchId = navigator.geolocation.watchPosition(
+        async (pos) => {
+          const coords = pos.coords;
+          setPosition([coords.longitude, coords.latitude]);
+          setSpeedMps(coords.speed || 0);
+          const map = mapRef.current;
+          if (map && map.getSource("user-pos")) {
+            map.getSource("user-pos").setData({
+              type: "FeatureCollection",
+              features: [{ type: "Feature", geometry: { type: "Point", coordinates: [coords.longitude, coords.latitude] } }]
+            });
+          }
+          try {
+            updateCarModelPosition(coords.longitude, coords.latitude, coords.heading || 0);
+          } catch(e) {}
+          const sl = await querySpeedLimitAt(coords.longitude, coords.latitude, MAPBOX_TOKEN);
+          setSpeedLimit(sl);
+          const w = await getWeather(coords.latitude, coords.longitude, OPENWEATHER_KEY);
+          setWeather(w);
+        },
+        (err) => console.warn(err),
+        { enableHighAccuracy: true, maximumAge: 1000 }
+      );
+    }
+    return () => {
+      if (watchId) navigator.geolocation.clearWatch(watchId);
+    };
+  }, []);
+
+  const carObjectRef = useRef(null);
+
+  async function loadThreeboxScript() {
+    if (window.Threebox) return;
+    await new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = "https://unpkg.com/threebox-plugin@0.0.1/dist/threebox.umd.js";
+      s.onload = resolve;
+      s.onerror = reject;
+      document.head.appendChild(s);
+    });
+  }
+
+  async function loadModel(name) {
+    const tb = tbRef.current;
+    if (!tb) return null;
+    const modelPath = `/models/${name}.glb`;
+    if (carObjectRef.current) {
+      try { tb.remove(carObjectRef.current); } catch(e){}
+      carObjectRef.current = null;
+    }
+    try {
+      const obj = await tb.loadGLTF(modelPath, { scale: 1, units: "meters" });
+      carObjectRef.current = obj;
+      tb.add(obj);
+      return obj;
+    } catch(e) {
+      console.warn("Model load failed", e);
+      return null;
+    }
+  }
+
+  function updateCarModelPosition(lng, lat, bearing = 0) {
+    const tb = tbRef.current;
+    if (!tb || !carObjectRef.current) return;
+    try {
+      carObjectRef.current.setCoords([lng, lat, 0]);
+      carObjectRef.current.setRotation({ x: 0, y: 0, z: bearing * Math.PI / 180 });
+      tb.update();
+    } catch(e) {}
+  }
+
+  async function onSearch() {
+    if (!query) return;
+    const geo = await forwardGeocode(query, MAPBOX_TOKEN);
+    if (!geo.features || geo.features.length === 0) return alert("No results");
+    const feature = geo.features[0];
+    const dest = feature.center;
+    mapRef.current.flyTo({ center: dest, zoom: 15 });
+    setRoute({ dest });
+  }
+
+  async function onGo() {
+    if (!route || !position) return alert("Set a destination and allow location");
+    const origin = position;
+    const dest = route.dest;
+    const dirs = await getDirections(origin, dest, MAPBOX_TOKEN);
+    if (!dirs.routes || dirs.routes.length === 0) return alert("No route");
+    const r = dirs.routes[0];
+    const map = mapRef.current;
+    if (map.getSource("route")) {
+      try { if (map.getLayer("routeLine")) map.removeLayer("routeLine"); } catch(e){}
+      try { map.removeSource("route"); } catch(e){}
+    }
+    map.addSource("route", { type: "geojson", data: { type: "Feature", geometry: r.geometry } });
+    map.addLayer({
+      id: "routeLine",
+      type: "line",
+      source: "route",
+      layout: { "line-cap": "round", "line-join": "round" },
+      paint: { "line-color": "#007A3D", "line-width": 6 }
+    });
+    setRoute((prev)=> ({...prev, geometry: r.geometry, distance: r.distance, duration: r.duration}));
+    setNavigating(true);
+    await loadModel(selectedModel);
+  }
+
+  function toggleStyle() {
+    setMapStyle(prev => prev === "mapbox/streets-v11" ? "mapbox/satellite-streets-v11" : "mapbox/streets-v11");
+  }
+
+  return (
+    <div style={{height:"100%"}}>
+      <div ref={mapContainer} id="map" style={{height:"100%"}} />
+      <div className="controls">
+        <div className="row">
+          <input value={query} placeholder="Search destination" onChange={(e)=>setQuery(e.target.value)} />
+        </div>
+        <div className="row">
+          <button className="btn" onClick={onSearch}>Search</button>
+          <button className="btn secondary" onClick={toggleStyle}>{mapStyle.includes("satellite") ? "Normal Map" : "Satellite"}</button>
+        </div>
+        <div className="row">
+          <select className="car-select" value={selectedModel} onChange={(e)=>setSelectedModel(e.target.value)}>
+            <option value="suv">SUV</option>
+            <option value="pickup">Pickup</option>
+            <option value="jeep">Jeep</option>
+            <option value="sport">Sport</option>
+            <option value="family">Family</option>
+          </select>
+        </div>
+        <div className="row">
+          <button className="btn" style={{background: "#1e8cff"}} onClick={onGo}>Go</button>
+          <button className="btn secondary" onClick={async ()=>{ await loadModel(selectedModel); alert('Model loaded'); }}>Load Model</button>
+        </div>
+
+        <div style={{fontSize:13, marginTop:8}}>
+          <div>Speed: {(speedMps * 3.6).toFixed(1)} km/h</div>
+          <div>Speed limit: {speedLimit ? `${speedLimit} km/h` : "N/A"}</div>
+          <div>Weather: {weather ? `${weather.weather[0].description}, ${weather.main.temp}°C` : "N/A"}</div>
+          <div>Nav: {navigating ? "Active" : "Idle"}</div>
+        </div>
+      </div>
+    </div>
+  );
+}
